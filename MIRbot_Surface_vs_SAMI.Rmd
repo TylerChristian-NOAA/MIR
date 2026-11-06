@@ -1,0 +1,372 @@
+---
+title: "MIRbot_Surface_vs_SAMI"
+author: "Tyler Christian"
+date: "2026-11-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+library(ggplot2)
+```
+
+## MIR Surface vs SAMI Bottles
+```{r,message=FALSE}
+setwd("~/Documents/R/MIR")
+bot <- read_csv("MIR_bot_data.csv", na = "NULL") |>
+  mutate(date = as.Date(collected_date))        # this file's dates are yyyy-mm-dd
+```
+
+## Derive sample type and site from collected_site
+
+```{r}
+bot <- bot |>
+  mutate(
+    type = case_when(
+      str_ends(collected_site, "_SAMI")  ~ "sami",
+      str_detect(collected_site, "_MB_") ~ "surface",
+      TRUE                               ~ NA_character_
+    ),
+    site = str_remove(collected_site, "_(SAMI|MB_.*)$")
+  )
+```
+
+
+## Difference in pH values between SAMI bottles and surface bottles
+
+Pair SAMI and surface samples taken at the same site on the same date and then find difference.
+```{r}
+pairs <- bot |>
+  filter(!is.na(type)) |>
+  select(site, date, type, spec_ph_measured, collected_temp) |>
+  pivot_wider(names_from = type,
+              values_from = c(spec_ph_measured, collected_temp)) |>
+  drop_na(spec_ph_measured_sami, spec_ph_measured_surface) |>
+  transmute(
+    site, date,
+    sami         = spec_ph_measured_sami,
+    surface      = spec_ph_measured_surface,
+    diff         = sami - surface,                       # SAMI minus surface
+    temp_sami    = collected_temp_sami,
+    temp_surface = collected_temp_surface,
+    temp_ok      = temp_sami < 34.9 & temp_surface < 34.9 # suspect surface bottle temp
+  ) |>
+  arrange(site, date)
+
+print(pairs, n = Inf)
+```
+There are no Cheeca values here because we don't take surface bottle samples at Cheeca (the contractors do it routinely unlike FKNMS teams elsewhere). Further down, I run comparisons of SAMI bottles to MapCO2 bottles for Cheeca to serve as an equivalent.
+
+<!-- 
+How it works: 
+
+Step 1: Carysfort_SAMI is a SAMI sample, Carysfort_MB_C5 is a surface sample, and str_remove() strips those suffixes to get a shared site name, Carysfort. Samples without either suffix (The Rocks, Little Conch, Cheeca) get NA type and drop out.
+
+Step 2: pivot_wider() puts each site and day on one row with SAMI and surface side by side. drop_na() keeps only days with both, and diff is SAMI minus surface. 
+-->
+
+
+# Summaries and tests, for all pairs and for the temp-OK pairs
+```{r}
+test_diffs <- function(x) {
+  tt <- t.test(x)               # one-sample t-test on differences = paired t-test
+  wt <- wilcox.test(x)
+  tibble(n = length(x), mean = mean(x), median = median(x), sd = sd(x),
+         min = min(x), max = max(x),
+         n_sami_higher = sum(x > 0), n_sami_lower = sum(x < 0),
+         ci_low = tt$conf.int[1], ci_high = tt$conf.int[2],
+         p_t = tt$p.value, p_wilcoxon = wt$p.value)
+}
+
+bind_rows(
+  all     = test_diffs(pairs$diff),
+  temp_ok = test_diffs(pairs$diff[pairs$temp_ok]),
+  .id = "set"
+)
+```
+
+<!-- 
+How it works:
+
+test_diffs() gives the descriptive statistics, plus a one-sample t-test and Wilcoxon test on the differences. The one-sample t-test on differences is the same as a paired t-test. The temp_ok flag drops pairs with a suspect ~35 °C temperature.
+-->
+
+# Summary statistics by site
+```{r}
+pairs |>
+  group_by(site) |>
+  summarise(n = n(), mean_all = mean(diff),
+            n_ok = sum(temp_ok), mean_ok = mean(diff[temp_ok]))
+```
+
+
+## Difference between SAMI and surface spec pH by site
+```{r}
+ggplot(pairs, aes(date, diff, colour = site)) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_point(size = 2.5) +
+  labs(x = NULL, y = "SAMI minus surface spec pH", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+
+
+
+################################################################################
+
+# Comparing Cheeca SAMI bottles to MapCO2 CalVal bottles
+
+```{r,message=FALSE}
+buoy_raw <- read_csv("MapCalVal_data.csv", na = "NULL")
+```
+
+<!-- 
+na = "NULL" turns the files’ literal NULL text into real missing values. 
+-->
+
+The buoy rows are kept only if they have a spec pH (357 of 413). 
+```{r}
+buoy <- buoy_raw |>
+  filter(collected_site == "Map_CO2_Buoy", !is.na(spec_ph_measured)) |>
+  mutate(date = as.Date(collected_date))                        # buoy file dates are yyyy-mm-dd
+
+sami <- bot |>
+  filter(site == "Cheeca", type == "sami") |>
+  mutate(date = as.Date(collected_date))                        # sami file dates are yyyy-mm-dd
+
+```
+
+<!-- 
+summ() returns one row of statistics for any vector.
+-->
+
+```{r}
+summ <- function(x) tibble(n = length(x), mean = mean(x), median = median(x),
+                           sd = sd(x), min = min(x), max = max(x))
+
+in_window <- buoy$date >= min(sami$date) & buoy$date <= max(sami$date)
+```
+
+<!-- 
+buoy_window restricts the buoy to the same date span as the SAMI samples, so the two cover a comparable period.
+-->
+
+```{r}
+bind_rows(
+  buoy_all    = summ(buoy$spec_ph_measured),
+  buoy_window = summ(buoy$spec_ph_measured[in_window]),
+  sami        = summ(sami$spec_ph_measured),
+  .id = "dataset"
+)
+```
+
+There are usually two MapCO2 buoy bottles a day so here I average them to get one value per day for comparison to the SAMI bottles. This also records how different the buoy bottles were so the spread can later be used as a rough measure of precision.
+```{r}
+buoy_days <- buoy |>
+  group_by(date) |>
+  summarise(n_bottles  = n(),
+            buoy_mean  = mean(spec_ph_measured),
+            bottle_range = max(spec_ph_measured) - min(spec_ph_measured),
+            .groups = "drop")
+```
+
+
+## Matching each SAMI sample to the nearest buoy day
+
+For each SAMI date, which.min(abs(...)) finds the buoy day with the smallest time gap. Ties go to the earlier day, because buoy_days is sorted by date. 
+
+lag_days shows how far apart the two sampling days were, which matters because only one SAMI sample falls on a buoy day. 
+<!--
+diff is SAMI minus the buoy day mean.
+-->
+```{r}
+matches <- sami |>
+  select(sami_date = date, sami_ph = spec_ph_measured) |>
+  mutate(
+    idx       = map_int(sami_date, \(d) which.min(abs(as.numeric(buoy_days$date - d)))),
+    buoy_date = buoy_days$date[idx],
+    lag_days  = as.numeric(buoy_date - sami_date),   # negative = buoy day was earlier
+    buoy_mean = buoy_days$buoy_mean[idx],
+    diff      = sami_ph - buoy_mean                   # SAMI minus buoy
+  )
+
+matches
+```
+
+<!-- 
+Code explanation: 
+idx is a temporary column in this step. It holds the row number in buoy_days of the buoy sampling day closest in time to each SAMI sample.
+
+For each SAMI sample date d, the code works in three steps:
+buoy_days$date - d gives the time gap in days between that SAMI date and every buoy sampling day.
+abs() removes the sign, so a buoy day 2 days earlier counts the same as one 2 days later.
+which.min() returns the position of the smallest gap, which is the nearest buoy day. idx is that position, for example 134. If two buoy days are equally close, which.min() returns the first, which is the earlier day.
+
+map_int() repeats this for each SAMI date and returns a plain integer vector, one row number per SAMI sample.
+
+Once you have idx, you can pull any column from the matching buoy row by position, as in buoy_days$date[idx] and buoy_days$buoy_mean[idx]. Without it, you’d have to repeat the nearest-day search for each column.
+-->
+
+
+## Summarize the differences, limited by lag
+
+This reports the difference statistics for all 11 matches, then only for pairs within 0, 3 and 7 days. The tighter windows are the more trustworthy ones. 
+
+The last two SAMI samples (Sept and Oct 2026) are 10 and 46 days from the nearest buoy day, so they only appear in the all-matches row. 
+
+I can update this data once Cheeca CalVal bottles come back and are analyzed for September onward.
+
+```{r}
+all_matches <- summ(matches$diff)
+
+by_window <- map_dfr(c(0, 3, 7), \(w) {
+  summ(matches$diff[abs(matches$lag_days) <= w]) |>
+    mutate(max_abs_lag = w, .before = 1)
+})
+
+bind_rows(all = all_matches, by_window, .id = "set")
+```
+
+
+## How noisy are buoy bottles collected on same day?
+
+On days with two bottles, this measures how much the bottles disagree. It gives a benchmark for judging whether a SAMI-minus-buoy difference of a few hundredths is meaningful.
+
+```{r}
+two <- filter(buoy_days, n_bottles == 2)
+
+tibble(
+  n_days        = nrow(two),
+  median_range  = median(two$bottle_range),
+  mean_range    = mean(two$bottle_range),
+  p90_range     = quantile(two$bottle_range, 0.9),
+  max_range     = max(two$bottle_range),
+  share_gt_0.05 = mean(two$bottle_range > 0.05),
+  share_gt_0.10 = mean(two$bottle_range > 0.10)
+)
+```
+
+## Seasonal Comparison by Month
+
+This averages each dataset by calendar month and joins them side by side for Cheeca. SAMI has no data in January, February, June or November, and one sample in most other months, so those cells are mostly single values.
+
+```{r}
+month_of <- function(d) as.integer(format(d, "%m"))
+
+monthly <- full_join(
+  buoy |> group_by(month = month_of(date)) |>
+    summarise(buoy_mean = mean(spec_ph_measured), buoy_n = n()),
+  sami |> group_by(month = month_of(date)) |>
+    summarise(sami_mean = mean(spec_ph_measured), sami_n = n()),
+  by = "month"
+) |> arrange(month)
+
+monthly
+```
+
+
+<!-- 
+Optional plot generated by Claude - asked it to consolidate to only overlapping time frames and results are below
+-->
+```{r,include=FALSE}
+ggplot() +
+  geom_point(data = buoy_days, aes(date, buoy_mean), colour = "grey60", size = 1) +
+  geom_point(data = sami, aes(date, spec_ph_measured), colour = "firebrick", size = 2.5) +
+  labs(x = NULL, y = "spec_ph_measured",
+       title = "Map_CO2_Buoy daily mean (grey) and Cheeca SAMI samples (red)")
+
+
+matches$diff[abs(matches$lag_days) <= 3]
+```
+
+## Plot of period covered by BOTH datasets
+```{r,include=FALSE}
+overlap_start <- max(min(buoy_days$date), min(sami$date))
+overlap_end   <- min(max(buoy_days$date), max(sami$date))
+
+buoy_overlap <- filter(buoy_days, date >= overlap_start, date <= overlap_end)
+sami_overlap <- filter(sami,      date >= overlap_start, date <= overlap_end)
+
+ggplot() +
+  geom_point(data = buoy_overlap, aes(date, buoy_mean),
+             colour = "grey60", size = 1.5) +
+  geom_point(data = sami_overlap, aes(date, spec_ph_measured),
+             colour = "firebrick", size = 2.5) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "spec_ph_measured",
+       title = "Map_CO2_Buoy daily mean (grey) and Cheeca SAMI samples (red)",
+       subtitle = paste(overlap_start, "to", overlap_end)) +
+  theme_minimal()
+```
+
+<!-- 
+What changed from the earlier version:
+Overlap dates: overlap_start is the later of the two datasets’ first dates, and overlap_end is the earlier of their last dates. Each dataset is then filtered to that range with filter(), so only data inside the shared period is plotted.
+
+Date axis: scale_x_date() puts a tick label every 3 months.
+
+Subtitle: paste() writes the overlap range into the subtitle.
+
+Theme: theme_minimal() is only a cosmetic choice, so you can drop it.
+-->
+
+<!--
+Modifying the daily mean plot to have a legend
+-->
+
+```{r}
+ggplot() +
+  geom_point(data = buoy_overlap,
+             aes(date, buoy_mean, colour = "MapCO2 Daily Mean"),
+             size = 1.5) +
+  geom_point(data = sami_overlap,
+             aes(date, spec_ph_measured, colour = "Cheeca SAMI Samples"),
+             size = 2.5) +
+  scale_colour_manual(
+    values = c("MapCO2 Daily Mean" = "grey60",
+               "Cheeca SAMI Samples"     = "firebrick")
+  ) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "spec_ph_measured", colour = NULL,
+       title = "Spec pH Comparison of MapCO2 Buoy and Cheeca SAMI Bottles",
+       subtitle = paste(overlap_start, "to", overlap_end)) +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+<!--
+What changed
+Colour inside aes(): Previously the colors were set outside aes(), so ggplot had nothing to build a legend from. Putting a text label in colour = inside aes() makes ggplot treat it as a category and draw a legend entry for it.
+
+scale_colour_manual(): The label is just a name. This line maps each name to the color you want. The names in values must match the labels in aes() exactly, or you’ll get default colors.
+
+colour = NULL in labs() removes the legend’s title, which would otherwise read “colour”.
+
+Title: It’s now a plain description, since the colors are explained by the legend.
+
+Legend position: legend.position = "bottom" puts it under the plot. Use "right" for the ggplot default, or "top".
+
+If you’d also like the legend to show the two dot sizes, move size inside aes() too and add scale_size_manual(values = c("Map_CO2_Buoy daily mean" = 1.5, "Cheeca SAMI samples" = 2.5)). Otherwise the legend keys will use the dots’ default size, which is fine for most plots.
+-->
+
+<!--
+Variation on above plot to show all of the buoy bottles instead of the average of each day
+-->
+```{r,include=FALSE}
+ggplot() +
+  geom_point(data = filter(buoy, date >= overlap_start, date <= overlap_end), aes(date, spec_ph_measured),
+             colour = "grey60", size = 1.5) +
+  geom_point(data = sami_overlap, aes(date, spec_ph_measured),
+             colour = "firebrick", size = 2.5) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "spec_ph_measured",
+       title = "Map_CO2_Buoy samples (grey) and Cheeca SAMI samples (red)",
+       subtitle = paste(overlap_start, "to", overlap_end)) +
+  theme_minimal()
+```
+
