@@ -1,0 +1,1281 @@
+---
+title: "MIR pH Comparisons"
+author: "Tyler Christian"
+date: "2026-11-13"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+
+---
+
+```{r setup, include=FALSE}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+library(ggplot2)
+library(ggrepel)
+library(knitr)
+library(kableExtra)
+library(tidyverse)
+library(lubridate)
+library(patchwork)
+library(tidyverse)
+library(lme4)
+library(lmerTest)       # adds p-values to lmer output
+```
+
+# MIR Surface vs SAMI Bottles
+
+## Overview
+
+Here I compare the spec pH for the SAMI bottles and the surface bottles taken at the MIR sites. Cheeca is not included because we don't take surface bottle samples here. This is done by contractors on a routine basis at the MapCO2 buoy whereas the other MIR sites only are occasionally visited by FKNMS partners. In section 2, I run comparisons of SAMI bottles to MapCO2 bottles for Cheeca to serve as an equivalent.
+
+<br>
+
+```{r,include=FALSE}
+setwd("~/Documents/R/MIR")
+bot <- read_csv("MIR_bot_data.csv", na = "NULL") |>
+  mutate(date = as.Date(collected_date))        # this file's dates are yyyy-mm-dd
+```
+
+```{r, include=FALSE}
+# Derive sample type and site from collected_site
+
+bot <- bot |>
+  mutate(
+    type = case_when(
+      str_ends(collected_site, "_SAMI")  ~ "sami",
+      str_detect(collected_site, "_MB_") ~ "surface",
+      TRUE                               ~ NA_character_
+    ),
+    site = str_remove(collected_site, "_(SAMI|MB_.*)$")
+  )
+```
+
+```{r, include=FALSE}
+pairs <- bot |>
+  filter(!is.na(type)) |>
+  select(site, date, type, spec_ph_measured, collected_temp) |>
+  pivot_wider(names_from = type,
+              values_from = c(spec_ph_measured, collected_temp)) |>
+  drop_na(spec_ph_measured_sami, spec_ph_measured_surface) |>
+  transmute(
+    site, date,
+    sami         = spec_ph_measured_sami,
+    surface      = spec_ph_measured_surface,
+    diff         = sami - surface,                       # SAMI minus surface
+    temp_sami    = collected_temp_sami,
+    temp_surface = collected_temp_surface,
+    temp_ok      = temp_sami < 34.9 & temp_surface < 34.9 # suspect surface bottle temp
+  ) |>
+  arrange(site, date)
+```
+
+
+## Plots
+
+```{r, echo=FALSE}
+panel_labels <- pairs |>
+  group_by(site) |>
+  summarise(lab = sprintf("%s (n = %d)\nmean SAMI - surface = %+.3f",
+                          first(site), n(), mean(diff))) |>
+  (\(x) setNames(x$lab, x$site))()
+
+site_cols <- c(Carysfort = "#2a78d6", Horseshoe = "#eb6834", Sombrero = "#1baf7a")
+
+#A one-row table: labeling points with difference greater than 0.05
+label_pt <- pairs |>
+  filter(abs(diff) > 0.05) |>
+  mutate(label = format(date, "%d %b %Y"))
+
+ggplot(pairs, aes(surface, sami, colour = site, shape = temp_ok)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_point(size = 3, stroke = 1.2) +
+  ggrepel::geom_text_repel(data = label_pt,
+                           aes(x = surface, y = sami, label = label),
+                           inherit.aes = FALSE,
+                           nudge_x = -0.03, nudge_y = -0.03,
+                           min.segment.length = 0,
+                           segment.colour = "grey40",
+                           size = 3, colour = "grey30") +
+  facet_wrap(~ site, labeller = labeller(site = panel_labels)) +
+  coord_fixed(xlim = c(7.94, 8.18), ylim = c(7.94, 8.18)) +
+  scale_colour_manual(values = site_cols, guide = "none") +
+  scale_shape_manual(
+    values = c(`TRUE` = 16, `FALSE` = 1),
+    labels = c(`TRUE` = "Temperature OK", `FALSE` = "Temperature recorded as 35 °C (suspect)"),
+    name = NULL
+  ) +
+  labs(x = "Surface spec pH", y = "SAMI spec pH",
+       title = "SAMI vs surface spec pH, paired by site and day") +
+  theme_minimal() +
+  theme(legend.position = "bottom",
+        strip.text = element_text(hjust = 0, face = "bold"))
+```
+
+## Statistics
+
+
+```{r, echo=FALSE}
+kable(pairs, caption = "Difference between Surface and SAMI Bottles" )
+```
+
+This tables shows the difference between SAMI and surface bottle samples taken at the same site on the same date.
+
+
+<br>
+
+```{r,echo=FALSE}
+site <- pairs |>
+  group_by(site) |>
+  summarise(n = n(), mean_all = mean(diff),
+            n_ok = sum(temp_ok), mean_ok = mean(diff[temp_ok]))
+
+kable(site, caption = "Average Difference by Site")
+```
+This table shows the average difference between SAMI and surface bottles by site.
+
+<br>
+
+```{r, echo=FALSE}
+test_diffs <- function(x) {
+  tt <- t.test(x)               # one-sample t-test on differences = paired t-test
+  wt <- wilcox.test(x)
+  tibble(n = length(x), mean = mean(x), median = median(x), sd = sd(x),
+         min = min(x), max = max(x),
+         n_sami_higher = sum(x > 0), n_sami_lower = sum(x < 0),
+         ci_low = tt$conf.int[1], ci_high = tt$conf.int[2],
+         p_t = tt$p.value, p_wilcoxon = wt$p.value)
+}
+
+stats <- bind_rows(
+  all     = test_diffs(pairs$diff),
+  temp_ok = test_diffs(pairs$diff[pairs$temp_ok]),
+  .id = "set"
+)
+
+kable(stats, caption = "Summary Statistics")%>%
+  kable_styling()%>%
+  scroll_box(width = "100%")
+```
+
+This table gives the results of a one-sample t-test and Wilcoxon test on the differences. The temp_ok flag drops pairs with a suspect ~35 °C temperature.
+
+<br>
+
+# MapCO2 Surface Bottles vs Cheeca SAMI Bottles
+
+
+```{r, include=FALSE}
+bot <- bot |>
+  mutate(
+    type = case_when(
+      str_ends(collected_site, "_SAMI")  ~ "sami",
+      str_detect(collected_site, "_MB_") ~ "surface",
+      TRUE                               ~ NA_character_
+    ),
+    site = str_remove(collected_site, "_(SAMI|MB_.*)$")
+  )
+
+map_raw <- read_csv("MapCalVal_data.csv", na = "NULL")
+
+map <- map_raw |>
+  filter(collected_site == "Map_CO2_Buoy", !is.na(spec_ph_measured)) |>
+  mutate(date = as.Date(collected_date))                        # buoy file dates are yyyy-mm-dd
+
+sami <- bot |>
+  filter(site == "Cheeca", type == "sami") |>
+  mutate(date = as.Date(collected_date))                        # sami file dates are yyyy-mm-dd
+```
+
+
+```{r, include=FALSE}
+# Map: one row per sampling day, with the range of that day's bottles
+map_days <- read_csv("MapCalVal_data.csv", na = "NULL") |>
+  filter(collected_site == "Map_CO2_Buoy", !is.na(spec_ph_measured)) |>
+  mutate(date = as.Date(collected_date)) |>
+  group_by(date) |>
+  summarise(map_mean = mean(spec_ph_measured),
+            map_min  = min(spec_ph_measured),
+            map_max  = max(spec_ph_measured), .groups = "drop")
+
+# Cheeca SAMI samples
+cheeca <- read_csv("MIR_bot_data.csv", na = "NULL") |>
+  filter(collected_site == "Cheeca_SAMI") |>
+  transmute(sami_date = as.Date(collected_date), sami = spec_ph_measured) |>
+  arrange(sami_date)
+```
+
+
+## Overview
+
+Here I compare the spec pH of the Cheeca SAMI bottles to the surface MapCO2 buoy bottles. There are typically two bottles taken each time the MapCO2 buoy site is sampled so they are averaged in the comparisons below.
+
+<br>
+
+## Plots
+
+```{r, echo=FALSE}
+overlap_start <- max(min(map_days$date), min(sami$date))
+overlap_end   <- min(max(map_days$date), max(sami$date))
+
+map_overlap <- filter(map_days, date >= overlap_start, date <= overlap_end)
+sami_overlap <- filter(sami,      date >= overlap_start, date <= overlap_end)
+
+ggplot() +
+  geom_point(data = map_overlap,
+             aes(date, map_mean, colour = "MapCO2 Daily Mean"),
+             size = 1.5) +
+  geom_point(data = sami_overlap,
+             aes(date, spec_ph_measured, colour = "Cheeca SAMI Samples"),
+             size = 2.5) +
+  scale_colour_manual(
+    values = c("MapCO2 Daily Mean" = "grey60",
+               "Cheeca SAMI Samples"     = "firebrick")
+  ) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "spec_ph_measured", colour = NULL,
+       title = "Spec pH Comparison of MapCO2 Buoy and Cheeca SAMI Bottles",
+       subtitle = paste(overlap_start, "to", overlap_end)) +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+<br>
+
+```{r, echo=FALSE}
+# Match each SAMI sample to the nearest buoy day
+match_df <- cheeca |>
+  mutate(idx       = map_int(sami_date, \(d) which.min(abs(as.numeric(map_days$date - d)))),
+         map_date = map_days$date[idx],
+         lag_days  = as.numeric(map_date - sami_date),
+         map_mean = map_days$map_mean[idx],
+         map_min  = map_days$map_min[idx],
+         map_max  = map_days$map_max[idx]) |>
+  filter(abs(lag_days) <= 7) |>                          # drop pairs that are too far apart
+  mutate(match_quality = if_else(abs(lag_days) <= 3,
+                                 "Daily mean, Map day within 3 days of SAMI sample",
+                                 "Daily mean, Map day 4-7 days from SAMI sample"))
+
+ggplot(match_df, aes(map_mean, sami, shape = match_quality)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_linerange(aes(xmin = map_min, xmax = map_max,
+                     colour = "Range of that day's map bottles"),
+                 orientation = "y", linewidth = 0.8) +
+  geom_point(size = 3, stroke = 1.2, colour = "#6250d6") +
+  scale_colour_manual(values = c("Range of that day's map bottles" = "grey70"), name = NULL) +
+  scale_shape_manual(values = c("Daily mean, Map day within 3 days of SAMI sample" = 16,
+                                "Daily mean, Map day 4-7 days from SAMI sample"   = 1),
+                     name = NULL) +
+  guides(linetype = guide_legend(order = 1),
+         shape    = guide_legend(order = 2),
+         colour   = guide_legend(order = 3)) +
+  coord_fixed(xlim = c(7.88, 8.18), ylim = c(7.88, 8.18)) +
+  labs(x = "MapCO2 Buoy spec pH",
+       y = "Cheeca SAMI spec pH",
+       title = "Cheeca SAMI vs MapCO2 Buoy") +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+<br>
+
+## Statistics
+
+```{r, echo=FALSE}
+summ <- function(x) tibble(n = length(x), mean = mean(x), median = median(x),
+                           sd = sd(x), min = min(x), max = max(x))
+
+in_window <- map$date >= min(sami$date) & map$date <= max(sami$date)
+
+map_stats <- bind_rows(
+  map_all    = summ(map$spec_ph_measured),
+  map_overlap = summ(map$spec_ph_measured[in_window]),
+  sami        = summ(sami$spec_ph_measured),
+  .id = "dataset"
+)
+
+kable(map_stats, caption = "Average spec pH of MapCO2 surface and MIR SAMI bottles")
+```
+
+Map_overlap compares the bottles taken at the MapCO2 during the same time period as those taken at the MIR Cheeca SAMI and removes bottles from the time frame proceeding SAMI sampling.
+
+<br>
+
+```{r, echo=FALSE}
+map_days <- map |>
+  group_by(date) |>
+  summarise(n_bottles  = n(),
+            map_mean  = mean(spec_ph_measured),
+            bottle_range = max(spec_ph_measured) - min(spec_ph_measured),
+            .groups = "drop")
+
+matches <- sami |>
+  select(sami_date = date, sami_ph = spec_ph_measured) |>
+  mutate(
+    idx       = map_int(sami_date, \(d) which.min(abs(as.numeric(map_days$date - d)))),
+    map_date = map_days$date[idx],
+    lag_days  = as.numeric(map_date - sami_date),   # negative = map day was earlier
+    map_mean = map_days$map_mean[idx],
+    diff      = sami_ph - map_mean                   # SAMI minus map
+  )
+
+kable(matches, caption = "pH Difference from nearest MapCO2 samples")
+```
+
+
+Since there are typically 2 MapCO2 surface bottles collected on each sampling day, they are averaged here to compare with the SAMI bottle samples.
+
+Only one SAMI sample falls on a MapCO2 sampling day.
+
+<br>
+
+```{r, echo=FALSE}
+all_matches <- summ(matches$diff)
+
+by_window <- map_dfr(c(0, 3, 7), \(w) {
+  summ(matches$diff[abs(matches$lag_days) <= w]) |>
+    mutate(max_abs_lag = w, .before = 1)
+})
+
+lag_diff<-bind_rows(all = all_matches, by_window, .id = "set")
+
+kable(lag_diff, caption = "Summary statistics based on lag")
+```
+This reports the difference statistics for all 10 matches, then only for pairs within 0, 3 and 7 days. The tighter windows are the more trustworthy ones. 
+
+<br>
+
+
+# MIR SAMI Bottles vs SAMI Instruments
+
+## Overview
+
+Here I compare the pH values of the SAMIs to the benthic bottle samples taken at SAMI deployment. The first few hours of SAMI readings are generally unreliable as the instrument clears the lines, which can be seen most obviously in the plots showing instrument pH around each bottle sample. In these analyses, I filtered out any bottles that didn't have a time recorded with them since they cannot accurately be compared to the SAMI instruments. I run each site individually and then compare all of them at the end. 
+
+<br>
+
+```{r, include=FALSE}
+read_sami <- function(path) {
+  lines <- read_lines(path)
+  hdr   <- which(str_starts(lines, "DateTime"))[1]   # metadata above this line varies by file
+  
+    # name the columns from the header line, so files with or without a Salinity column both work
+  hdr_cols <- str_split_1(lines[hdr], "\t") |> str_trim()
+  nm <- case_when(str_starts(hdr_cols, "DateTime") ~ "datetime",
+                  hdr_cols == "SAMIpH"    ~ "pH",
+                  hdr_cols == "pHerror"   ~ "pH_err",
+                  hdr_cols == "TempC"     ~ "temp_c",
+                  hdr_cols == "Salinity"  ~ "salinity",
+                  hdr_cols == "Battery V" ~ "battery_v",
+                  str_starts(hdr_cols, "Flags") ~ "flags",
+                  TRUE ~ hdr_cols)
+
+ read_delim(path, delim = "\t", skip = hdr, col_names = nm, trim_ws = TRUE,
+             col_types = cols(.default = col_character())) |>   # keep flags as text so "0000" survives
+    mutate(datetime = mdy_hms(datetime, tz = "UTC"),
+           across(any_of(c("pH", "pH_err", "temp_c", "salinity", "battery_v")), as.numeric),
+           flags = str_trim(flags),
+           clean = flags == "0000" & !is.na(pH),
+           file  = basename(path))
+}
+
+```
+
+
+```{r, include=FALSE}
+compare_site <- function(sami_dir, bottle_file, bottle_site,
+                         file_pattern = "_out\\.txt$",
+                         window_h = 2, tol_min = 5) {
+
+  files <- list.files(sami_dir, pattern = file_pattern, full.names = TRUE)
+  stopifnot("No SAMI files found: check sami_dir" = length(files) > 0)
+
+  sami <- files |>
+    map(read_sami) |>
+    list_rbind() |>
+    arrange(datetime, desc(clean)) |>     # if two files share a timestamp, the clean row comes first
+    distinct(datetime, .keep_all = TRUE)  # ...and is the one kept
+
+  bot <- read_csv(bottle_file, na = "NULL") |>
+    filter(collected_site == bottle_site,
+           !is.na(utc_time)) |>           # drop bottles with no recorded collection time
+    mutate(bottle_time = ymd_hms(paste(utc_date, utc_time), tz = "UTC"))
+
+  cmp <- bot |>
+    mutate(
+      win       = map(bottle_time, \(bt) {
+        sami |> filter(clean,
+                       abs(as.numeric(difftime(datetime, bt, units = "mins"))) <= window_h * 60 + tol_min)
+      }),
+      n_inst    = map_int(win, nrow),
+      inst_mean = map_dbl(win, \(w) if (nrow(w) > 0) mean(w$pH) else NA_real_),
+      diff      = inst_mean - spec_ph_measured              # instrument minus bottle
+    ) |>
+    filter(n_inst > 0) |>                                    # keep bottles with instrument data around them
+    select(utc_date, bottle_time, collected_temp, bottle_pH = spec_ph_measured,
+           n_inst, inst_mean, diff)
+
+  list(sami = sami, cmp = cmp)
+}
+```
+
+## Carysfort
+
+```{r, include=FALSE}
+# ---- Read in Carysfort data ------------------------------------------------------
+CFres <- compare_site(sami_dir    = "Carysfort",       # folder holding the 9 Cheeca files
+                    bottle_file = "MIR_bot_data.csv",
+                    bottle_site = "Carysfort_SAMI")
+CFsami <- CFres$sami
+cmp_carysfort  <- CFres$cmp
+
+```
+
+
+### Plots
+```{r, echo=FALSE}
+
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = "#e4e3df"),
+          axis.title = element_text(colour = ink2),
+          plot.title = element_text(face = "bold", size = 11))
+)
+
+# Instrument record: pH is NA wherever a reading isn't clean, so the line breaks at gaps
+inst <- CFsami |> mutate(pH_clean = if_else(clean, pH, NA_real_))
+
+# ---- A. Full record: hourly instrument pH + bottles ---------------------------
+pA <- ggplot() +
+  geom_line(data = inst, aes(datetime, pH_clean), colour = blue, linewidth = 0.3) +
+  geom_point(data = cmp_carysfort, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3) +
+  annotate("text", x = as.POSIXct("2025-09-15", tz = "UTC"), y = 8.17, size = 3, colour = ink2,
+           label = "no valid pH\n(27 Jun - 3 Dec 2025)") +
+  annotate("text", x = as.POSIXct("2026-07-12", tz = "UTC"), y = 8.19, size = 3, colour = ink2,
+           label = "mostly no valid pH\n(25 Jun - 28 Jul 2026)") +
+  scale_x_datetime(date_breaks = "2 months", date_labels = "%b %Y") +
+  coord_cartesian(ylim = c(7.82, 8.30)) +
+  labs(x = NULL, y = "spec pH",
+       title = "Instrument record (flags 0000 only; blue) and bottle samples (orange)")
+
+# ---- B. Instrument vs bottle, with 1:1 line -----------------------------------
+lims <- c(7.94, 8.26)
+
+pB <- ggplot(cmp_carysfort, aes(bottle_pH, inst_mean)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = ink2) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  geom_text_repel(aes(label = format(utc_date, "%d %b %y")),
+                  size = 3, colour = ink2, min.segment.length = 0, segment.colour = "grey60") +
+  coord_equal(xlim = lims, ylim = lims) +
+  labs(x = "Bottle spec pH",
+       y = "Instrument pH (mean of clean readings within ±2 h)",
+       title = "Instrument vs bottle (dashed line = 1:1)")
+
+# ---- C. Difference over time ---------------------------------------------------
+pC <- ggplot(cmp_carysfort, aes(bottle_time, diff)) +
+  geom_hline(yintercept = 0, colour = ink2) +
+  geom_segment(aes(xend = bottle_time, yend = 0), colour = "grey70", linewidth = 0.6) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  scale_x_datetime(date_breaks = "3 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "Instrument minus bottle (pH)", title = "Difference over time")
+
+# ---- Panel A on its own: full record ------------------------------------------
+fig_A <- pA +
+  labs(title = "Carysfort SAMI: hourly instrument pH and bottle samples",
+       subtitle = "Blue line = clean instrument readings (flags 0000); orange points = bottle spec pH (9 bottles with recorded times)")
+
+fig_A
+ggsave("carysfort_record_panelA.png", fig_A, width = 13, height = 4.5, dpi = 150, bg = "white")
+
+```
+
+<br>
+
+```{r, echo=FALSE}
+# ---- Panels B and C together: comparison ----------------------------------------
+fig_BC <- (pB | pC) +
+  plot_annotation(title = "Carysfort SAMI: instrument pH vs bottle samples, 9 bottles with recorded times")
+
+fig_BC
+ggsave("carysfort_comparison_panelsBC.png", fig_BC, width = 13, height = 6, dpi = 150, bg = "white")
+```
+
+<br>
+
+```{r, echo=FALSE}
+# ---------------------- 12 hr plots -----------------------------
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+half_h <- 12
+
+lab_levels <- format(sort(cmp_carysfort$utc_date), "%d %b %Y")
+bpts <- cmp_carysfort |>
+  mutate(label = factor(format(utc_date, "%d %b %Y"), levels = lab_levels))
+
+win_all <- bpts |>
+  mutate(w = map(bottle_time, \(bt) {
+    CFsami |>
+      filter(clean,
+             abs(as.numeric(difftime(datetime, bt, units = "hours"))) <= half_h) |>
+      select(datetime, pH)
+  })) |>
+  select(label, w) |>
+  unnest(w)
+
+mid <- win_all |>
+  left_join(select(bpts, label, bottle_pH), by = "label") |>
+  group_by(label) |>
+  summarise(mid = median(c(pH, first(bottle_pH))), .groups = "drop")
+
+blank <- bpts |>
+  left_join(mid, by = "label") |>
+  transmute(label,
+            x_lo = bottle_time - hours(half_h), x_hi = bottle_time + hours(half_h),
+            y_lo = mid - 0.17,                  y_hi = mid + 0.17)
+
+p <- ggplot() +
+  geom_blank(data = blank, aes(x_lo, y_lo)) +
+  geom_blank(data = blank, aes(x_hi, y_hi)) +
+  geom_vline(data = bpts, aes(xintercept = bottle_time),
+             colour = orange, linetype = "dashed", linewidth = 0.4) +
+  geom_line(data = win_all, aes(datetime, pH), colour = blue, linewidth = 0.4) +
+  geom_point(data = win_all, aes(datetime, pH), colour = blue, size = 1.6) +
+  geom_point(data = bpts, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3.5) +
+  scale_x_datetime(date_breaks = "6 hours", date_labels = "%H:%M") +
+  facet_wrap(~label, scales = "free", ncol = 3) +
+  labs(title = "Carysfort SAMI: instrument pH around each bottle sample",
+       subtitle = "Blue = clean hourly instrument readings (flags 0000); orange point = bottle pH; dashed line = bottle collection time (UTC)",
+       x = "UTC", y = "spec pH") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "#e4e3df"),
+        strip.text = element_text(face = "bold", hjust = 0),
+        plot.title = element_text(face = "bold"),
+        axis.title = element_text(colour = ink2))
+
+p
+ggsave("carysfort_12h_windows_9.png", p, width = 11, height = 8, dpi = 150, bg = "white")
+```
+<br>
+
+### Statistics
+
+```{r, echo=FALSE}
+# ---- Run it for Carysfort ------------------------------------------------------
+kable(cmp_carysfort, caption = "Carysfort Bottles vs SAMIs")
+```
+
+
+```{r, echo=FALSE}
+# ---- Summary and tests -------------------------------------------------------
+summarise_diff <- function(d) {
+  tibble(n = length(d), mean = mean(d), median = median(d), sd = sd(d),
+         min = min(d), max = max(d), n_instrument_higher = sum(d > 0),
+         t_p = t.test(d)$p.value,
+         ci_low  = t.test(d)$conf.int[1],
+         ci_high = t.test(d)$conf.int[2],
+         wilcox_p = wilcox.test(d)$p.value)
+}
+
+CFsum<-bind_rows(
+  all      = summarise_diff(cmp_carysfort$diff),
+  .id = "set"
+)
+
+kable(CFsum, caption = "Carysfort Summary")
+```
+
+
+<br>
+
+## Horseshoe
+
+```{r, include=FALSE}
+# ---- Read in Horseshoe data ------------------------------------------------------
+HSres <- compare_site(sami_dir    = "Horseshoe",       # folder holding the 6 Horseshoe files
+                    bottle_file = "MIR_bot_data.csv",
+                    bottle_site = "Horseshoe_SAMI")
+
+HSsami <- HSres$sami
+cmp_horseshoe  <- HSres$cmp
+```
+
+### Plots
+
+```{r, echo=FALSE}
+
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = "#e4e3df"),
+          axis.title = element_text(colour = ink2),
+          plot.title = element_text(face = "bold", size = 11))
+)
+
+# Instrument record: pH is NA wherever a reading isn't clean, so the line breaks at gaps
+inst <- HSsami |> mutate(pH_clean = if_else(clean, pH, NA_real_))
+
+# Bottle you set aside in the summary (13 Mar 2026), used only to ring it in the plots
+cmp_horseshoe <- cmp_horseshoe |> mutate(exclude = utc_date == as.Date("2026-03-13"))
+
+# ---- A. Full record: hourly instrument pH + bottles ---------------------------
+pA <- ggplot() +
+  geom_line(data = inst, aes(datetime, pH_clean), colour = blue, linewidth = 0.3) +
+  geom_point(data = cmp_horseshoe, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3) +
+  annotate("text", x = as.POSIXct("2025-05-29", tz = "UTC"), y = 8.17, size = 3, colour = ink2,
+           label = "no instrument data\n(19 May - 9 Jun 2025)") +
+  scale_x_datetime(date_breaks = "2 months", date_labels = "%b %Y") +
+  coord_cartesian(ylim = c(7.85, 8.30)) +
+  labs(x = NULL, y = "spec pH",
+       title = "Instrument record (flags 0000 only; blue) and bottle samples (orange)")
+
+# ---- B. Instrument vs bottle, with 1:1 line -----------------------------------
+lims <- c(7.94, 8.14)
+
+pB <- ggplot(cmp_horseshoe, aes(bottle_pH, inst_mean)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = ink2) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  geom_point(data = filter(cmp_horseshoe, exclude), shape = 1, size = 6, colour = ink2) +   # ring = set aside in summary
+  geom_text_repel(aes(label = format(utc_date, "%d %b %y")),
+                  size = 3, colour = ink2, min.segment.length = 0, segment.colour = "grey60") +
+  coord_equal(xlim = lims, ylim = lims) +
+  labs(x = "Bottle spec pH",
+       y = "Instrument pH (mean of clean readings within ±2 h)",
+       title = "Instrument vs bottle (dashed line = 1:1; ring = set aside)")
+
+# ---- C. Difference over time ---------------------------------------------------
+pC <- ggplot(cmp_horseshoe, aes(bottle_time, diff)) +
+  geom_hline(yintercept = 0, colour = ink2) +
+  geom_segment(aes(xend = bottle_time, yend = 0), colour = "grey70", linewidth = 0.6) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  geom_point(data = filter(cmp_horseshoe, exclude), shape = 1, size = 6, colour = ink2) +
+  scale_x_datetime(date_breaks = "3 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "Instrument minus bottle (pH)", title = "Difference over time")
+
+# ---- Panel A on its own: full record ------------------------------------------
+fig_A <- pA +
+  labs(title = "Horseshoe SAMI: hourly instrument pH and bottle samples",
+       subtitle = "Blue line = clean instrument readings (flags 0000); orange points = bottle spec pH (6 bottles with recorded times)")
+
+fig_A
+ggsave("horseshoe_record_panelA.png", fig_A, width = 13, height = 4.5, dpi = 150, bg = "white")
+
+```
+<br>
+
+```{r, echo=FALSE}
+# ---- Panels B and C together: comparison ----------------------------------------
+fig_BC <- (pB | pC) +
+  plot_annotation(title = "Horseshoe SAMI: instrument pH vs bottle samples, 6 bottles with recorded times")
+
+fig_BC
+ggsave("horseshoe_comparison_panelsBC.png", fig_BC, width = 13, height = 6, dpi = 150, bg = "white")
+```
+<br>
+
+```{r, echo=FALSE}
+# ---------------------- 12 hr plots -----------------------------
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+half_h <- 12
+
+lab_levels <- format(sort(cmp_horseshoe$utc_date), "%d %b %Y")
+bpts <- cmp_horseshoe |>
+  mutate(label = factor(format(utc_date, "%d %b %Y"), levels = lab_levels))
+
+win_all <- bpts |>
+  mutate(w = map(bottle_time, \(bt) {
+    HSsami |>
+      filter(clean,
+             abs(as.numeric(difftime(datetime, bt, units = "hours"))) <= half_h) |>
+      select(datetime, pH)
+  })) |>
+  select(label, w) |>
+  unnest(w)
+
+mid <- win_all |>
+  left_join(select(bpts, label, bottle_pH), by = "label") |>
+  group_by(label) |>
+  summarise(mid = median(c(pH, first(bottle_pH))), .groups = "drop")
+
+blank <- bpts |>
+  left_join(mid, by = "label") |>
+  transmute(label,
+            x_lo = bottle_time - hours(half_h), x_hi = bottle_time + hours(half_h),
+            y_lo = mid - 0.17,                  y_hi = mid + 0.17)
+
+p <- ggplot() +
+  geom_blank(data = blank, aes(x_lo, y_lo)) +
+  geom_blank(data = blank, aes(x_hi, y_hi)) +
+  geom_vline(data = bpts, aes(xintercept = bottle_time),
+             colour = orange, linetype = "dashed", linewidth = 0.4) +
+  geom_line(data = win_all, aes(datetime, pH), colour = blue, linewidth = 0.4) +
+  geom_point(data = win_all, aes(datetime, pH), colour = blue, size = 1.6) +
+  geom_point(data = bpts, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3.5) +
+  scale_x_datetime(date_breaks = "6 hours", date_labels = "%H:%M") +
+  facet_wrap(~label, scales = "free", ncol = 3) +
+  labs(title = "Horseshoe SAMI: instrument pH around each bottle sample",
+       subtitle = "Blue = clean hourly instrument readings (flags 0000); orange point = bottle pH; dashed line = bottle collection time (UTC)",
+       x = "UTC", y = "spec pH") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "#e4e3df"),
+        strip.text = element_text(face = "bold", hjust = 0),
+        plot.title = element_text(face = "bold"),
+        axis.title = element_text(colour = ink2))
+
+p
+ggsave("horseshoe_12h_windows_9.png", p, width = 11, height = 8, dpi = 150, bg = "white")
+```
+
+
+<br>
+
+### Statistics
+
+
+```{r,echo=FALSE}
+# ---- Run it for Horseshoe ------------------------------------------------------
+kable(cmp_horseshoe, caption = "Horseshoe Bottles vs SAMIs")
+```
+
+
+
+ 
+```{r, echo=FALSE}
+# ---- Summary and tests -------------------------------------------------------
+summarise_diff <- function(d) {
+  tibble(n = length(d), mean = mean(d), median = median(d), sd = sd(d),
+         min = min(d), max = max(d), n_instrument_higher = sum(d > 0),
+         t_p = t.test(d)$p.value,
+         ci_low  = t.test(d)$conf.int[1],
+         ci_high = t.test(d)$conf.int[2],
+         wilcox_p = wilcox.test(d)$p.value)
+}
+
+HSsum<-bind_rows(
+  all      = summarise_diff(cmp_horseshoe$diff),
+  .id = "set"
+)
+
+kable(HSsum, caption = "Horseshoe Summary")
+```
+
+
+
+<br>
+
+## Cheeca
+```{r, include=FALSE}
+# ---- Read in Cheeca data ------------------------------------------------------
+CRres <- compare_site(sami_dir    = "Cheeca",       # folder holding the 9 Cheeca files
+                    bottle_file = "MIR_bot_data.csv",
+                    bottle_site = "Cheeca_SAMI")
+CRsami <- CRres$sami
+cmp_cheeca  <- CRres$cmp
+
+```
+
+
+```{r, include=FALSE}
+# ---- 4. Optional: exclude a bottle you don't trust ----------------------------
+cmp_cheeca <- cmp_cheeca |> mutate(exclude = utc_date == as.Date("2025-09-10"))   # one clean reading, just after a new deployment
+
+```
+
+### Plots
+
+```{r,echo=FALSE}
+
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = "#e4e3df"),
+          axis.title = element_text(colour = ink2),
+          plot.title = element_text(face = "bold", size = 11))
+)
+
+# Instrument record: pH is NA wherever a reading isn't clean, so the line breaks at gaps
+inst <- CRsami |> mutate(pH_clean = if_else(clean, pH, NA_real_))
+
+# ---- A. Full record: hourly instrument pH + bottles ---------------------------
+pA <- ggplot() +
+  geom_line(data = inst, aes(datetime, pH_clean), colour = blue, linewidth = 0.3) +
+  geom_point(data = cmp_cheeca, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3) +
+  annotate("text", x = as.POSIXct("2025-10-29", tz = "UTC"), y = 8.17, size = 3, colour = ink2,
+           label = "no instrument data\n(19 Sep - 8 Dec 2025)") +
+  scale_x_datetime(date_breaks = "2 months", date_labels = "%b %Y") +
+  coord_cartesian(ylim = c(7.70, 8.35)) +
+  labs(x = NULL, y = "spec pH",
+       title = "Instrument record (flags 0000 only; blue) and bottle samples (orange)")
+
+# ---- B. Instrument vs bottle, with 1:1 line -----------------------------------
+lims <- c(7.88, 8.18)
+
+pB <- ggplot(cmp_cheeca, aes(bottle_pH, inst_mean)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = ink2) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  geom_point(data = filter(cmp_cheeca, exclude), shape = 1, size = 6, colour = ink2) +
+  geom_text_repel(aes(label = format(utc_date, "%d %b %y")),
+                  size = 3, colour = ink2, min.segment.length = 0, segment.colour = "grey60") +
+  coord_equal(xlim = lims, ylim = lims) +
+  labs(x = "Bottle spec pH",
+       y = "Instrument pH (mean of clean readings within ±2 h)",
+       title = "Instrument vs bottle (dashed line = 1:1)")
+
+# ---- C. Difference over time ---------------------------------------------------
+pC <- ggplot(cmp_cheeca, aes(bottle_time, diff)) +
+  geom_hline(yintercept = 0, colour = ink2) +
+  geom_segment(aes(xend = bottle_time, yend = 0), colour = "grey70", linewidth = 0.6) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  geom_point(data = filter(cmp_cheeca, exclude), shape = 1, size = 6, colour = ink2) +
+  scale_x_datetime(date_breaks = "3 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "Instrument minus bottle (pH)", title = "Difference over time")
+
+# ---- Panel A on its own: full record ------------------------------------------
+fig_A <- pA +
+  labs(title = "Cheeca SAMI: hourly instrument pH and bottle samples",
+       subtitle = "Blue line = clean instrument readings (flags 0000); orange points = bottle spec pH (7 bottles with recorded times)")
+
+fig_A
+ggsave("cheeca_record_panelA.png", fig_A, width = 13, height = 4.5, dpi = 150, bg = "white")
+
+```
+
+<br>
+
+```{r, echo=FALSE}
+# ---- Panels B and C together: comparison ----------------------------------------
+fig_BC <- (pB | pC) +
+  plot_annotation(title = "Cheeca SAMI: instrument pH vs bottle samples, 9 bottles with recorded times")
+
+fig_BC
+ggsave("cheeca_comparison_panelsBC.png", fig_BC, width = 13, height = 6, dpi = 150, bg = "white")
+
+```
+<br>
+
+```{r, echo=FALSE}
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+half_h <- 12
+
+lab_levels <- format(sort(cmp_cheeca$utc_date), "%d %b %Y")
+bpts <- cmp_cheeca |>
+  mutate(label = factor(format(utc_date, "%d %b %Y"), levels = lab_levels))
+
+win_all <- bpts |>
+  mutate(w = map(bottle_time, \(bt) {
+    CRsami |>
+      filter(clean,
+             abs(as.numeric(difftime(datetime, bt, units = "hours"))) <= half_h) |>
+      select(datetime, pH)
+  })) |>
+  select(label, w) |>
+  unnest(w)
+
+mid <- win_all |>
+  left_join(select(bpts, label, bottle_pH), by = "label") |>
+  group_by(label) |>
+  summarise(mid = median(c(pH, first(bottle_pH))), .groups = "drop")
+
+blank <- bpts |>
+  left_join(mid, by = "label") |>
+  transmute(label,
+            x_lo = bottle_time - hours(half_h), x_hi = bottle_time + hours(half_h),
+            y_lo = mid - 0.17,                  y_hi = mid + 0.17)
+
+p <- ggplot() +
+  geom_blank(data = blank, aes(x_lo, y_lo)) +
+  geom_blank(data = blank, aes(x_hi, y_hi)) +
+  geom_vline(data = bpts, aes(xintercept = bottle_time),
+             colour = orange, linetype = "dashed", linewidth = 0.4) +
+  geom_line(data = win_all, aes(datetime, pH), colour = blue, linewidth = 0.4) +
+  geom_point(data = win_all, aes(datetime, pH), colour = blue, size = 1.6) +
+  geom_point(data = bpts, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3.5) +
+  scale_x_datetime(date_breaks = "6 hours", date_labels = "%H:%M") +
+  facet_wrap(~label, scales = "free", ncol = 4) +
+  labs(title = "Cheeca SAMI: instrument pH around each bottle sample",
+       subtitle = "Blue = clean hourly instrument readings (flags 0000); orange point = bottle pH; dashed line = bottle collection time (UTC)",
+       x = "UTC", y = "spec pH") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "#e4e3df"),
+        strip.text = element_text(face = "bold", hjust = 0),
+        plot.title = element_text(face = "bold"),
+        axis.title = element_text(colour = ink2))
+
+p
+ggsave("cheeca_12h_windows_9.png", p, width = 11, height = 8, dpi = 150, bg = "white")
+```
+
+
+<br>
+
+### Statistics
+
+```{r,echo=FALSE}
+# ---- Run it for Cheeca ------------------------------------------------------
+kable(cmp_cheeca, caption = "Cheeca Bottles vs SAMIs")
+```
+
+ 
+```{r, echo=FALSE}
+# ---- Summary and tests -------------------------------------------------------
+summarise_diff <- function(d) {
+  tibble(n = length(d), mean = mean(d), median = median(d), sd = sd(d),
+         min = min(d), max = max(d), n_instrument_higher = sum(d > 0),
+         t_p = t.test(d)$p.value,
+         ci_low  = t.test(d)$conf.int[1],
+         ci_high = t.test(d)$conf.int[2],
+         wilcox_p = wilcox.test(d)$p.value)
+}
+
+CRsum<-bind_rows(
+  all      = summarise_diff(cmp_cheeca$diff),
+  excluded = summarise_diff(cmp_cheeca$diff[!cmp_cheeca$exclude]),
+  .id = "set"
+)
+
+kable(CRsum, caption = "Cheeca Summary")
+```
+
+
+
+<br>
+
+## Sombrero
+
+```{r, include=FALSE}
+# ---- Read in Sombrero data ------------------------------------------------------
+SRres <- compare_site(sami_dir    = "Sombrero",       # folder holding the ?? files
+                    bottle_file = "MIR_bot_data.csv",
+                    bottle_site = "Sombrero_SAMI")
+
+SRsami <- SRres$sami
+cmp_sombrero  <- SRres$cmp
+```
+
+### Plots
+
+```{r, echo=FALSE}
+
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = "#e4e3df"),
+          axis.title = element_text(colour = ink2),
+          plot.title = element_text(face = "bold", size = 11))
+)
+
+# Instrument record: pH is NA wherever a reading isn't clean, so the line breaks at gaps
+inst <- SRsami |> mutate(pH_clean = if_else(clean, pH, NA_real_))
+
+# ---- A. Full record: hourly instrument pH + bottles ---------------------------
+pA <- ggplot() +
+  geom_line(data = inst, aes(datetime, pH_clean), colour = blue, linewidth = 0.3) +
+  geom_point(data = cmp_sombrero, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3) +
+  annotate("text", x = as.POSIXct("2025-12-19", tz = "UTC"), y = 8.20, size = 3, colour = ink2,
+           label = "no valid pH\n(25 Oct 2025 - 12 Feb 2026)") +
+  annotate("text", x = as.POSIXct("2026-08-20", tz = "UTC"), y = 8.20, size = 3, colour = ink2,
+           label = "no valid pH\n(12 Jul - 28 Sep 2026)") +
+  scale_x_datetime(date_breaks = "2 months", date_labels = "%b %Y") +
+  coord_cartesian(ylim = c(7.80, 8.30)) +
+  labs(x = NULL, y = "spec pH",
+       title = "Instrument record (flags 0000 only; blue) and bottle samples (orange)")
+
+
+# ---- B. Instrument vs bottle, with 1:1 line -----------------------------------
+lims <- c(7.99, 8.15)
+
+pB <- ggplot(cmp_sombrero, aes(bottle_pH, inst_mean)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = ink2) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  geom_text_repel(aes(label = format(utc_date, "%d %b %y")),
+                  size = 3, colour = ink2, min.segment.length = 0, segment.colour = "grey60") +
+  coord_equal(xlim = lims, ylim = lims) +
+  labs(x = "Bottle spec pH",
+       y = "Instrument pH (mean of clean readings within ±2 h)",
+       title = "Instrument vs bottle (dashed line = 1:1)")
+
+# ---- C. Difference over time ---------------------------------------------------
+pC <- ggplot(cmp_sombrero, aes(bottle_time, diff)) +
+  geom_hline(yintercept = 0, colour = ink2) +
+  geom_segment(aes(xend = bottle_time, yend = 0), colour = "grey70", linewidth = 0.6) +
+  geom_point(shape = 21, fill = blue, colour = "white", stroke = 1, size = 3.5) +
+  scale_x_datetime(date_breaks = "4 months", date_labels = "%b %Y") +
+  labs(x = NULL, y = "Instrument minus bottle (pH)", title = "Difference over time")
+
+# ---- Panel A on its own: full record ------------------------------------------
+fig_A <- pA +
+  labs(title = "Sombrero SAMI: hourly instrument pH and bottle samples",
+       subtitle = "Blue line = clean instrument readings (flags 0000); orange points = bottle spec pH (3 bottles with recorded times)")
+
+fig_A
+ggsave("sombrero_record_panelA.png", fig_A, width = 13, height = 4.5, dpi = 150, bg = "white")
+
+```
+
+<br>
+
+```{r, echo=FALSE}
+# ---- Panels B and C together: comparison ----------------------------------------
+fig_BC <- (pB | pC) +
+  plot_annotation(title = "Sombrero SAMI: instrument pH vs bottle samples, 3 bottles with recorded times")
+
+fig_BC
+ggsave("sombrero_comparison_panelsBC.png", fig_BC, width = 13, height = 6, dpi = 150, bg = "white")
+
+```
+
+<br>
+
+```{r, echo=FALSE}
+blue <- "#2a78d6"; orange <- "#eb6834"; ink2 <- "#52514e"
+half_h <- 12
+
+lab_levels <- format(sort(cmp_sombrero$utc_date), "%d %b %Y")
+bpts <- cmp_sombrero |>
+  mutate(label = factor(format(utc_date, "%d %b %Y"), levels = lab_levels))
+
+win_all <- bpts |>
+  mutate(w = map(bottle_time, \(bt) {
+    SRsami |>
+      filter(clean,
+             abs(as.numeric(difftime(datetime, bt, units = "hours"))) <= half_h) |>
+      select(datetime, pH)
+  })) |>
+  select(label, w) |>
+  unnest(w)
+
+mid <- win_all |>
+  left_join(select(bpts, label, bottle_pH), by = "label") |>
+  group_by(label) |>
+  summarise(mid = median(c(pH, first(bottle_pH))), .groups = "drop")
+
+blank <- bpts |>
+  left_join(mid, by = "label") |>
+  transmute(label,
+            x_lo = bottle_time - hours(half_h), x_hi = bottle_time + hours(half_h),
+            y_lo = mid - 0.17,                  y_hi = mid + 0.17)
+
+p <- ggplot() +
+  geom_blank(data = blank, aes(x_lo, y_lo)) +
+  geom_blank(data = blank, aes(x_hi, y_hi)) +
+  geom_vline(data = bpts, aes(xintercept = bottle_time),
+             colour = orange, linetype = "dashed", linewidth = 0.4) +
+  geom_line(data = win_all, aes(datetime, pH), colour = blue, linewidth = 0.4) +
+  geom_point(data = win_all, aes(datetime, pH), colour = blue, size = 1.6) +
+  geom_point(data = bpts, aes(bottle_time, bottle_pH),
+             shape = 21, fill = orange, colour = "white", stroke = 1, size = 3.5) +
+  scale_x_datetime(date_breaks = "6 hours", date_labels = "%H:%M") +
+  facet_wrap(~label, scales = "free", ncol = 4) +
+  labs(title = "Sombrero SAMI: instrument pH around each bottle sample",
+       subtitle = "Blue = clean hourly instrument readings (flags 0000); orange point = bottle pH; dashed line = bottle collection time (UTC)",
+       x = "UTC", y = "spec pH") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "#e4e3df"),
+        strip.text = element_text(face = "bold", hjust = 0),
+        plot.title = element_text(face = "bold"),
+        axis.title = element_text(colour = ink2))
+
+p
+ggsave("sombrero_12h_windows_9.png", p, width = 11, height = 8, dpi = 150, bg = "white")
+```
+
+
+<br>
+
+### Statistics
+
+```{r,echo=FALSE}
+# ---- Run it for Sombrero ------------------------------------------------------
+kable(cmp_sombrero, caption = "Sombrero Bottles vs SAMIs")
+```
+
+
+
+ 
+```{r, echo=FALSE}
+# ---- Summary and tests -------------------------------------------------------
+summarise_diff <- function(d) {
+  tibble(n = length(d), mean = mean(d), median = median(d), sd = sd(d),
+         min = min(d), max = max(d), n_instrument_higher = sum(d > 0),
+         t_p = t.test(d)$p.value,
+         ci_low  = t.test(d)$conf.int[1],
+         ci_high = t.test(d)$conf.int[2],
+         wilcox_p = wilcox.test(d)$p.value)
+}
+
+SRsum<-bind_rows(
+  all      = summarise_diff(cmp_sombrero$diff),
+  .id = "set"
+)
+
+kable(SRsum, caption = "Sombrero Summary")
+```
+
+<br>
+
+## All Sites
+
+### Overview
+
+SAMI pH values are compared to all the MIR sites' benthic bottle samples taken upon deployment. Suspect bottle samples are shown as rings in the plots.
+
+```{r, include=FALSE}
+all_cmp <- bind_rows(
+  mutate(cmp_carysfort, site = "Carysfort"),
+  mutate(cmp_cheeca,    site = "Cheeca"),
+  mutate(cmp_horseshoe, site = "Horseshoe"),
+  mutate(cmp_sombrero,  site = "Sombrero")
+) |>
+  filter(!(site == "Cheeca"    & utc_date == as.Date("2025-09-10")),   # same exclusions as the workbooks
+         !(site == "Horseshoe" & utc_date == as.Date("2026-03-13")))
+
+
+# all_cmp: the four sites' cmp tables stacked, with a site column (as before).
+# excl_cmp: the two bottles set aside, drawn as open rings.
+excl_cmp <- bind_rows(
+  mutate(cmp_cheeca    |> filter(utc_date == as.Date("2025-09-10")), site = "Cheeca"),
+  mutate(cmp_horseshoe |> filter(utc_date == as.Date("2026-03-13")), site = "Horseshoe")
+)
+
+site_means <- all_cmp |> group_by(site) |> summarise(m = mean(diff), .groups = "drop")
+pooled     <- mean(all_cmp$diff)
+```
+
+
+### Plots
+
+```{r, echo=FALSE}
+library(tidyverse)
+
+pal  <- c(Carysfort = "#2a78d6", Cheeca = "#eb6834", Horseshoe = "#1baf7a", Sombrero = "#6250d6")
+ink2 <- "#52514e"
+
+theme_sites <- theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom",
+        legend.title    = element_blank(),
+        panel.grid.minor = element_blank(),
+        plot.title      = element_text(face = "bold"))
+
+site_scale <- scale_colour_manual(values = pal)
+
+# ---- Plot 1: instrument vs bottle, 1:1 ----
+pA <- ggplot(all_cmp, aes(bottle_pH, inst_mean, colour = site)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey35") +
+  geom_point(size = 3) +
+  geom_point(data = excl_cmp, shape = 1, size = 3.5, stroke = 1.2) +  # set-aside bottles
+  site_scale +
+  coord_equal(xlim = c(7.78, 8.26), ylim = c(7.78, 8.26)) +
+  labs(title = "Instrument vs bottle, all sites",
+       x = "Bottle spec pH",
+       y = "Instrument pH (mean of clean readings within ±2 h)") +
+  theme_sites
+
+pA
+```
+<br>
+
+```{r,echo=FALSE}
+# ---- Plot 2: difference by site ----
+site_means <- all_cmp |> group_by(site) |> summarise(m = mean(diff), .groups = "drop")
+pooled     <- mean(all_cmp$diff)
+
+pB <- ggplot(all_cmp, aes(site, diff, colour = site)) +
+  geom_hline(yintercept = 0, colour = "grey35") +
+  geom_hline(yintercept = pooled, linetype = "dotted", colour = "grey35") +
+  geom_jitter(width = 0.12, height = 0, size = 2.8) +
+  geom_point(data = excl_cmp, shape = 1, size = 3.5, stroke = 1.2) +
+  geom_errorbar(data = site_means, aes(y = m, ymin = m, ymax = m),
+                width = 0.6, colour = "black", linewidth = 0.8) +
+  site_scale +
+  labs(title = "Difference by site",
+       x = NULL, y = "Instrument minus bottle (pH)") +
+  theme_sites
+
+pB
+```
+
+<br>
+
+```{r, echo=FALSE}
+# ---- Plot 3: difference vs in-situ bottle temperature ----
+fit <- lm(diff ~ collected_temp, data = all_cmp)
+
+pC <- ggplot(all_cmp, aes(collected_temp, diff, colour = site)) +
+  geom_hline(yintercept = 0, colour = "grey80") +
+  geom_abline(intercept = coef(fit)[1], slope = coef(fit)[2], colour = "black", linewidth = 0.8) +
+  geom_point(size = 3) +
+  geom_point(data = excl_cmp, shape = 1, size = 3.5, stroke = 1.2) +
+  site_scale +
+  labs(title = "Difference vs temperature",
+       x = "Bottle temperature, in situ (°C)",
+       y = "Instrument minus bottle (pH)") +
+  theme_sites
+
+pC
+```
+
+
+
+<br>
+```{r, include=FALSE}
+# ---- Save each on its own ----
+ggsave("all_sites_1_instrument_vs_bottle.png",     pA, width = 7,   height = 7.6, dpi = 150, bg = "white")
+ggsave("all_sites_2_difference_by_site.png",       pB, width = 7,   height = 6,   dpi = 150, bg = "white")
+ggsave("all_sites_3_difference_vs_temperature.png", pC, width = 7.5, height = 6,   dpi = 150, bg = "white")
+```
+
+
+### Statistics
+
+```{r, echo=FALSE}
+# Mean offset, allowing each site to have its own baseline
+m0 <- lmer(diff ~ 1 + (1 | site), data = all_cmp)
+summary(m0)
+confint(m0)
+
+# Does the offset change with bottle temperature?
+m1 <- lmer(diff ~ collected_temp + (1 | site), data = all_cmp)
+summary(m1)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
